@@ -403,12 +403,15 @@ async def list_models():
 @app.get("/health")
 async def health():
     """健康检查端点"""
+    from fastapi.responses import JSONResponse
     try:
         db = SessionLocal()
-        # 检查数据库连接
-        accounts = account_pool_manager.list_accounts(db, active_only=True)
-        api_keys = api_key_manager.list_keys(db, active_only=True)
-        db.close()
+        try:
+            # 检查数据库连接
+            accounts = account_pool_manager.list_accounts(db, active_only=True)
+            api_keys = api_key_manager.list_keys(db, active_only=True)
+        finally:
+            db.close()
         
         return {
             "status": "healthy",
@@ -417,10 +420,14 @@ async def health():
             "version": "2.0.0"
         }
     except Exception as e:
-        return {
-            "status": "unhealthy",
-            "error": str(e)
-        }
+        logger.error(f"健康检查失败: {e}", exc_info=True)
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "error": str(e)
+            }
+        )
 
 
 @app.post("/v1/messages")
@@ -485,7 +492,7 @@ async def create_message(request: Request, db: Session = Depends(get_db)):
                         account_pool_manager.update_health_status(
                             db, account.id, False, str(e)
                         )
-                        return
+                        raise
 
                 async for event in handle_amazonq_stream(byte_stream(), model=model, request_data=request_data):
                     # 尝试解析事件以获取 tokens 信息
@@ -497,9 +504,16 @@ async def create_message(request: Request, db: Session = Depends(get_db)):
                                 input_tokens = usage.get("input_tokens", 0)
                                 output_tokens = usage.get("output_tokens", 0)
                                 last_event_data = event_data
-                        except (json.JSONDecodeError, KeyError):
-                            pass
+                        except json.JSONDecodeError as parse_err:
+                            logger.debug(f"无法解析流事件数据: {parse_err}")
                     yield event
+            except Exception as stream_err:
+                logger.error(f"流处理异常，向客户端发送错误事件: {stream_err}")
+                error_event = json.dumps({
+                    "type": "error",
+                    "error": {"type": "api_error", "message": f"上游流处理错误: {str(stream_err)}"}
+                })
+                yield f"event: error\ndata: {error_event}\n\n"
             finally:
                 try:
                     await upstream_stream_context.__aexit__(None, None, None)
@@ -607,7 +621,7 @@ async def create_message_non_stream(request: Request, db: Session, original_mode
                 account_pool_manager.update_health_status(
                     db, account.id, False, str(e)
                 )
-                raise HTTPException(status_code=502, detail=f"上游服务错误: {str(e)}")
+                raise
 
         # 收集所有 SSE 事件
         try:
@@ -627,7 +641,8 @@ async def create_message_non_stream(request: Request, db: Session, original_mode
                         try:
                             event_data = json.loads(data_str)
                             claude_events.append(event_data)
-                        except json.JSONDecodeError:
+                        except json.JSONDecodeError as parse_err:
+                            logger.warning(f"非流模式: 无法解析事件数据: {parse_err}, data: {data_str[:200]}")
                             continue
         finally:
             try:
@@ -692,6 +707,9 @@ async def create_message_non_stream(request: Request, db: Session, original_mode
     
     except HTTPException:
         raise
+    except httpx.RequestError as e:
+        logger.error(f"处理非流请求时上游连接错误: {e}", exc_info=True)
+        raise HTTPException(status_code=502, detail=f"上游服务错误: {str(e)}")
     except Exception as e:
         logger.error(f"处理非流请求时发生错误: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"内部服务器错误: {str(e)}")

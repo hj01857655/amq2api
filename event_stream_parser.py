@@ -118,7 +118,8 @@ class EventStreamParser:
             if payload_data:
                 try:
                     payload = json.loads(payload_data.decode('utf-8'))
-                except (json.JSONDecodeError, UnicodeDecodeError):
+                except (json.JSONDecodeError, UnicodeDecodeError) as e:
+                    logger.debug(f"Payload 非 JSON 格式，保留原始字节: {e}")
                     payload = payload_data
 
             return {
