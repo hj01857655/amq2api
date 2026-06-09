@@ -336,12 +336,16 @@ async def lifespan(app: FastAPI):
     logger.info("后台任务已停止")
 
 
-# 创建 FastAPI 应用
+# 创建 FastAPI 应用 — disable interactive docs in production
+_enable_docs = os.getenv("ENABLE_DOCS", "false").lower() in ("true", "1", "yes")
 app = FastAPI(
     title="Amazon Q to Claude/OpenAI API Proxy",
     description="将 Claude/OpenAI API 请求转换为 Amazon Q 请求的代理服务，支持账号池管理",
     version="2.0.0",
-    lifespan=lifespan
+    lifespan=lifespan,
+    docs_url="/docs" if _enable_docs else None,
+    redoc_url="/redoc" if _enable_docs else None,
+    openapi_url="/openapi.json" if _enable_docs else None,
 )
 
 # 挂载静态文件
@@ -371,7 +375,8 @@ async def admin_dashboard(request: Request):
 
 
 @app.get("/v1/models")
-async def list_models():
+async def list_models(request: Request):
+    await verify_api_key(request)
     import time
     
     current_time = int(time.time())
@@ -406,20 +411,17 @@ async def health():
     try:
         db = SessionLocal()
         # 检查数据库连接
-        accounts = account_pool_manager.list_accounts(db, active_only=True)
-        api_keys = api_key_manager.list_keys(db, active_only=True)
+        account_pool_manager.list_accounts(db, active_only=True)
         db.close()
         
         return {
             "status": "healthy",
-            "active_accounts": len(accounts),
-            "active_api_keys": len(api_keys),
             "version": "2.0.0"
         }
     except Exception as e:
+        logger.error(f"健康检查失败: {e}")
         return {
-            "status": "unhealthy",
-            "error": str(e)
+            "status": "unhealthy"
         }
 
 
@@ -458,7 +460,7 @@ async def create_message(request: Request, db: Session = Depends(get_db)):
                     f"modelId={final_request.get('conversationState', {}).get('currentMessage', {}).get('userInputMessage', {}).get('modelId')}")
         try:
             request_json = json.dumps(final_request, ensure_ascii=False, indent=2)
-            logger.info(f"完整请求体（前2000字符）:\n{request_json[:2000]}...")
+            logger.debug(f"完整请求体（前2000字符）:\n{request_json[:2000]}...")
         except Exception as e:
             logger.warning(f"无法序列化请求体: {e}")
         
@@ -551,7 +553,8 @@ async def create_message(request: Request, db: Session = Depends(get_db)):
         raise
     except Exception as e:
         logger.error(f"处理请求时发生错误: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"内部服务器错误: {str(e)}")
+        logger.error(f"内部服务器错误: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="内部服务器错误")
 
 
 async def create_message_non_stream(request: Request, db: Session, original_model: str = "gpt-4", api_key_info=None):
@@ -590,7 +593,7 @@ async def create_message_non_stream(request: Request, db: Session, original_mode
                     f"modelId={final_request.get('conversationState', {}).get('currentMessage', {}).get('userInputMessage', {}).get('modelId')}")
         try:
             request_json = json.dumps(final_request, ensure_ascii=False, indent=2)
-            logger.info(f"完整请求体（非流，前2000字符）:\n{request_json[:2000]}...")
+            logger.debug(f"完整请求体（非流，前2000字符）:\n{request_json[:2000]}...")
         except Exception as e:
             logger.warning(f"无法序列化请求体: {e}")
         
@@ -694,7 +697,8 @@ async def create_message_non_stream(request: Request, db: Session, original_mode
         raise
     except Exception as e:
         logger.error(f"处理非流请求时发生错误: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"内部服务器错误: {str(e)}")
+        logger.error(f"内部服务器错误: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="内部服务器错误")
 
 
 @app.post("/v1/chat/completions")
@@ -771,7 +775,8 @@ async def create_chat_completion(request: Request, db: Session = Depends(get_db)
         raise
     except Exception as e:
         logger.error(f"处理 OpenAI 请求时发生错误: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"内部服务器错误: {str(e)}")
+        logger.error(f"内部服务器错误: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail="内部服务器错误")
 
 
 def parse_claude_request(data: dict) -> ClaudeRequest:

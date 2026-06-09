@@ -104,6 +104,12 @@ class AccountPoolManager:
         logger.info(f"Added account to pool: {name}")
         return account
     
+    # Fields that are safe to update via the admin API
+    UPDATABLE_FIELDS = frozenset({
+        "name", "refresh_token", "client_id", "client_secret",
+        "profile_arn", "is_active", "requests_per_minute", "notes",
+    })
+
     def update_account(self, db: Session, account_id: int, **kwargs) -> Optional[Account]:
         """Update account properties"""
         account = db.query(Account).filter(Account.id == account_id).first()
@@ -111,7 +117,7 @@ class AccountPoolManager:
             return None
         
         for key, value in kwargs.items():
-            if hasattr(account, key):
+            if key in self.UPDATABLE_FIELDS:
                 setattr(account, key, value)
         
         account.updated_at = datetime.now()

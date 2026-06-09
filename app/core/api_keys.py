@@ -104,6 +104,12 @@ class ApiKeyManager:
             query = query.filter(ApiKey.is_active == True)
         return query.all()
     
+    # Fields that are safe to update via the admin API
+    UPDATABLE_FIELDS = frozenset({
+        "name", "description", "is_active", "is_admin",
+        "requests_per_minute", "requests_per_day",
+    })
+
     def update_key(self, db: Session, key_id: int, **kwargs) -> Optional[ApiKey]:
         """Update API key properties"""
         api_key = db.query(ApiKey).filter(ApiKey.id == key_id).first()
@@ -111,7 +117,7 @@ class ApiKeyManager:
             return None
         
         for key, value in kwargs.items():
-            if hasattr(api_key, key) and key != 'key':  # Don't allow changing the key itself
+            if key in self.UPDATABLE_FIELDS:
                 setattr(api_key, key, value)
         
         api_key.updated_at = datetime.now()
