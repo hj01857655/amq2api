@@ -29,6 +29,10 @@ from app.core.auth_middleware import verify_api_key
 from app.core.openai_converter import convert_openai_to_claude, convert_claude_to_openai_stream, convert_claude_to_openai_non_stream
 from app.api.admin import router as admin_router
 from app.core.admin_api_auth import get_admin_api_key
+from app.utils.headers import build_amazonq_api_headers
+from app.utils.upstream import create_byte_stream, log_request_debug_info
+from app.utils.sse import parse_sse_events
+from app.utils.usage_logging import record_usage
 
 # 配置日志
 logging.basicConfig(
@@ -59,20 +63,7 @@ def build_upstream_error_detail(error_text: str) -> str:
 
 
 def build_amazonq_headers(access_token: str) -> dict:
-    import uuid
-
-    return {
-        "Authorization": f"Bearer {access_token}",
-        "Content-Type": "application/x-amz-json-1.0",
-        "X-Amz-Target": "AmazonCodeWhispererStreamingService.GenerateAssistantResponse",
-        "User-Agent": "aws-sdk-rust/1.3.9 ua/2.1 api/codewhispererstreaming/0.1.11582 os/macos lang/rust/1.87.0 md/appVersion-1.19.3 app/AmazonQ-For-CLI",
-        "X-Amz-User-Agent": "aws-sdk-rust/1.3.9 ua/2.1 api/codewhispererstreaming/0.1.11582 os/macos lang/rust/1.87.0 m/F app/AmazonQ-For-CLI",
-        "X-Amzn-Codewhisperer-Optout": "true",
-        "Amz-Sdk-Request": "attempt=1; max=3",
-        "Amz-Sdk-Invocation-Id": str(uuid.uuid4()),
-        "Accept": "*/*",
-        "Accept-Encoding": "gzip, deflate, br"
-    }
+    return build_amazonq_api_headers(access_token)
 
 
 def build_final_request_for_account(claude_req: ClaudeRequest, account) -> dict:
@@ -184,40 +175,13 @@ async def open_upstream_stream_with_retry(db: Session, claude_req: ClaudeRequest
 
 async def wrap_claude_sse_as_openai(claude_response: StreamingResponse):
     """将 Claude SSE 事件流转换为 OpenAI chat.completion.chunk 格式。"""
-    import json
-
     async for chunk in claude_response.body_iterator:
         if not chunk:
             continue
 
-        if isinstance(chunk, bytes):
-            chunk_text = chunk.decode("utf-8")
-        else:
-            chunk_text = chunk
+        chunk_text = chunk.decode("utf-8") if isinstance(chunk, bytes) else chunk
 
-        event_type = None
-        for line in chunk_text.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-
-            if line.startswith("event: "):
-                event_type = line[7:].strip()
-                continue
-
-            if not line.startswith("data: "):
-                continue
-
-            data_str = line[6:].strip()
-            if data_str == "[DONE]":
-                continue
-
-            try:
-                event_data = json.loads(data_str)
-            except json.JSONDecodeError:
-                logger.warning(f"无法解析 Claude SSE 数据为 JSON: {data_str[:200]}")
-                continue
-
+        for event_type, event_data in parse_sse_events(chunk_text):
             converted = convert_claude_to_openai_stream(
                 event_data,
                 event_type or event_data.get("type", "")
@@ -449,46 +413,29 @@ async def create_message(request: Request, db: Session = Depends(get_db)):
         )
         logger.info(f"使用账号: {account.name}")
 
-        # 调试：记录请求的关键信息（用于调试400错误）
-        import json
-        logger.info(f"请求结构检查: conversationId={final_request.get('conversationState', {}).get('conversationId')}, "
-                    f"history_count={len(final_request.get('conversationState', {}).get('history', []))}, "
-                    f"has_userInputMessageContext={bool(final_request.get('conversationState', {}).get('currentMessage', {}).get('userInputMessage', {}).get('userInputMessageContext'))}, "
-                    f"has_envState={bool(final_request.get('conversationState', {}).get('currentMessage', {}).get('userInputMessage', {}).get('userInputMessageContext', {}).get('envState'))}, "
-                    f"modelId={final_request.get('conversationState', {}).get('currentMessage', {}).get('userInputMessage', {}).get('modelId')}")
-        try:
-            request_json = json.dumps(final_request, ensure_ascii=False, indent=2)
-            logger.info(f"完整请求体（前2000字符）:\n{request_json[:2000]}...")
-        except Exception as e:
-            logger.warning(f"无法序列化请求体: {e}")
+        log_request_debug_info(final_request)
         
         # 返回流式响应
         import json
         import time
-        from app.models.database import UsageLog
         
         start_time = time.time()
         input_tokens = 0
         output_tokens = 0
-        last_event_data = None
         
         async def claude_stream():
-            nonlocal input_tokens, output_tokens, last_event_data
+            nonlocal input_tokens, output_tokens
             try:
-                async def byte_stream():
-                    try:
-                        async for chunk in upstream_response.aiter_bytes():
-                            if chunk:
-                                yield chunk
-                    except httpx.RequestError as e:
-                        logger.error(f"流式请求错误: {e}")
-                        account_pool_manager.update_health_status(
-                            db, account.id, False, str(e)
-                        )
-                        return
+                def on_stream_error(e):
+                    account_pool_manager.update_health_status(
+                        db, account.id, False, str(e)
+                    )
 
-                async for event in handle_amazonq_stream(byte_stream(), model=model, request_data=request_data):
-                    # 尝试解析事件以获取 tokens 信息
+                async for event in handle_amazonq_stream(
+                    create_byte_stream(upstream_response, on_error=on_stream_error),
+                    model=model,
+                    request_data=request_data
+                ):
                     if event.startswith("data: "):
                         try:
                             event_data = json.loads(event[6:].strip())
@@ -496,7 +443,6 @@ async def create_message(request: Request, db: Session = Depends(get_db)):
                                 usage = event_data["usage"]
                                 input_tokens = usage.get("input_tokens", 0)
                                 output_tokens = usage.get("output_tokens", 0)
-                                last_event_data = event_data
                         except (json.JSONDecodeError, KeyError):
                             pass
                     yield event
@@ -506,36 +452,19 @@ async def create_message(request: Request, db: Session = Depends(get_db)):
                 finally:
                     await upstream_client.aclose()
 
-                # 流处理完成后记录使用日志
-                try:
-                    response_time = time.time() - start_time
-                    usage_log = UsageLog(
-                        api_key_id=api_key_info.get("api_key_id") if api_key_info else None,
-                        account_id=account.id,
-                        model=model,
-                        endpoint="/v1/messages",
-                        method="POST",
-                        input_tokens=input_tokens,
-                        output_tokens=output_tokens,
-                        status_code=200,
-                        response_time=response_time,
-                        ip_address=request.client.host if request.client else None,
-                        user_agent=request.headers.get("user-agent")
-                    )
-                    db.add(usage_log)
-                    
-                    # 更新账号统计
-                    account_pool_manager.record_success(db, account.id)
-                    account.total_requests += 1
-                    account.total_tokens += (input_tokens + output_tokens)
-                    account.last_used = datetime.now()
-                    
-                    # 注意：API key 统计已在 verify_api_key 的 validate_key 中更新，无需重复更新
-                    
-                    db.commit()
-                except Exception as e:
-                    logger.error(f"记录使用日志失败: {e}", exc_info=True)
-                    db.rollback()
+                record_usage(
+                    db=db,
+                    account=account,
+                    account_pool_manager=account_pool_manager,
+                    model=model,
+                    endpoint="/v1/messages",
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    response_time=time.time() - start_time,
+                    api_key_info=api_key_info,
+                    ip_address=request.client.host if request.client else None,
+                    user_agent=request.headers.get("user-agent"),
+                )
         
         return StreamingResponse(
             claude_stream(),
@@ -581,54 +510,25 @@ async def create_message_non_stream(request: Request, db: Session, original_mode
         )
         logger.info(f"使用账号: {account.name}")
 
-        # 调试：记录请求的关键信息（非流式，用于调试400错误）
-        import json
-        logger.info(f"请求结构检查（非流）: conversationId={final_request.get('conversationState', {}).get('conversationId')}, "
-                    f"history_count={len(final_request.get('conversationState', {}).get('history', []))}, "
-                    f"has_userInputMessageContext={bool(final_request.get('conversationState', {}).get('currentMessage', {}).get('userInputMessage', {}).get('userInputMessageContext'))}, "
-                    f"has_envState={bool(final_request.get('conversationState', {}).get('currentMessage', {}).get('userInputMessage', {}).get('userInputMessageContext', {}).get('envState'))}, "
-                    f"modelId={final_request.get('conversationState', {}).get('currentMessage', {}).get('userInputMessage', {}).get('modelId')}")
-        try:
-            request_json = json.dumps(final_request, ensure_ascii=False, indent=2)
-            logger.info(f"完整请求体（非流，前2000字符）:\n{request_json[:2000]}...")
-        except Exception as e:
-            logger.warning(f"无法序列化请求体: {e}")
+        log_request_debug_info(final_request, prefix="（非流）")
         
         # 收集所有流事件
         claude_events = []
 
-        async def byte_stream():
-            try:
-                async for chunk in upstream_response.aiter_bytes():
-                    if chunk:
-                        yield chunk
-            except httpx.RequestError as e:
-                logger.error(f"请求错误: {e}")
-                account_pool_manager.update_health_status(
-                    db, account.id, False, str(e)
-                )
-                raise HTTPException(status_code=502, detail=f"上游服务错误: {str(e)}")
+        def on_stream_error(e):
+            account_pool_manager.update_health_status(
+                db, account.id, False, str(e)
+            )
 
         # 收集所有 SSE 事件
         try:
-            async for sse_event in handle_amazonq_stream(byte_stream(), model=model, request_data=request_data):
-                # 解析 SSE 事件（格式: "event: {type}\ndata: {json}\n\n"）
-                # 每个 sse_event 是一个完整的 SSE 事件字符串
-                lines = sse_event.strip().split('\n')
-                for line in lines:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    
-                    if line.startswith("data: "):
-                        data_str = line[6:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            event_data = json.loads(data_str)
-                            claude_events.append(event_data)
-                        except json.JSONDecodeError:
-                            continue
+            async for sse_event in handle_amazonq_stream(
+                create_byte_stream(upstream_response, on_error=on_stream_error),
+                model=model,
+                request_data=request_data
+            ):
+                for _evt_type, event_data in parse_sse_events(sse_event):
+                    claude_events.append(event_data)
         finally:
             try:
                 await upstream_stream_context.__aexit__(None, None, None)
@@ -650,43 +550,23 @@ async def create_message_non_stream(request: Request, db: Session, original_mode
         openai_response["model"] = original_model
         
         # 记录使用日志
-        try:
-            from app.models.database import UsageLog
-            import time
-            response_time = time.time() - start_time
-            
-            # 从响应中提取 tokens
-            usage = openai_response.get("usage", {})
-            input_tokens = usage.get("prompt_tokens", 0)
-            output_tokens = usage.get("completion_tokens", 0)
-            
-            usage_log = UsageLog(
-                api_key_id=api_key_info.get("api_key_id") if api_key_info else None,
-                account_id=account.id,
-                model=original_model,
-                endpoint="/v1/chat/completions",
-                method="POST",
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                status_code=200,
-                response_time=response_time,
-                ip_address=request.client.host if request.client else None,
-                user_agent=request.headers.get("user-agent")
-            )
-            db.add(usage_log)
-            
-            # 更新账号统计
-            account_pool_manager.record_success(db, account.id)
-            account.total_requests += 1
-            account.total_tokens += (input_tokens + output_tokens)
-            account.last_used = datetime.now()
-            
-            # 注意：API key 统计已在 verify_api_key 的 validate_key 中更新，无需重复更新
-            
-            db.commit()
-        except Exception as e:
-            logger.error(f"记录使用日志失败: {e}", exc_info=True)
-            db.rollback()
+        usage = openai_response.get("usage", {})
+        input_tokens = usage.get("prompt_tokens", 0)
+        output_tokens = usage.get("completion_tokens", 0)
+
+        record_usage(
+            db=db,
+            account=account,
+            account_pool_manager=account_pool_manager,
+            model=original_model,
+            endpoint="/v1/chat/completions",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            response_time=time.time() - start_time,
+            api_key_info=api_key_info,
+            ip_address=request.client.host if request.client else None,
+            user_agent=request.headers.get("user-agent"),
+        )
         
         return JSONResponse(content=openai_response)
     

@@ -20,6 +20,7 @@ from models import (
     claude_tool_to_codewhisperer_tool,
     extract_text_from_claude_content
 )
+from app.utils.content import extract_system_text as _extract_system_text
 
 logger = logging.getLogger(__name__)
 TOOL_RESULT_FALLBACK_TEXT = "Please continue based on the tool results."
@@ -62,15 +63,7 @@ def ensure_non_empty_tool_result_prompt(text: str, has_tool_result: bool) -> str
 
 def extract_system_text(system: Optional[Any]) -> str:
     """提取 Claude request 中的 system 文本。"""
-    if isinstance(system, str):
-        return system
-    if isinstance(system, list):
-        text_parts = []
-        for block in system:
-            if isinstance(block, dict) and block.get("type") == "text":
-                text_parts.append(block.get("text", ""))
-        return "\n".join(text_parts)
-    return ""
+    return _extract_system_text(system)
 
 
 def build_effective_system_text(system: Optional[Any]) -> str:

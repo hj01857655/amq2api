@@ -24,6 +24,8 @@ from models import (
     MessageStop,
     AssistantResponseEnd
 )
+from app.utils.tokens import count_tokens
+from app.utils.content import extract_all_text_for_token_estimation
 
 logger = logging.getLogger(__name__)
 
@@ -453,95 +455,16 @@ class AmazonQStreamHandler:
         return False
 
     def _count_tokens(self, text: str) -> int:
-        """
-        计算文本的 token 数量
-        使用 tiktoken 精确计算,失败时回退到简化估算
-
-        Args:
-            text: 文本内容
-
-        Returns:
-            int: token 数量
-        """
-        if not text:
-            return 0
-        
-        try:
-            import tiktoken
-            # Claude 使用类似 GPT-4 的 tokenizer (cl100k_base)
-            encoding = tiktoken.get_encoding("cl100k_base")
-            return len(encoding.encode(text))
-        except Exception as e:
-            # 回退到简化估算:平均每 4 个字符约等于 1 个 token
-            logger.debug(f"tiktoken 计数失败,使用简化估算: {e}")
-            return max(1, len(text) // 4)
+        """计算文本的 token 数量（委托给共享工具函数）。"""
+        return count_tokens(text)
     
     def _estimate_input_tokens(self, request_data: dict) -> int:
-        """
-        估算输入 token 数量
-
-        Args:
-            request_data: Claude API 请求数据
-
-        Returns:
-            int: 估算的输入 token 数量
-        """
+        """估算输入 token 数量（委托给共享工具函数）。"""
         try:
-            import json
-
-            # 收集所有文本内容
-            text_parts = []
-
-            # 统计 system prompt (可能是字符串或数组)
-            system = request_data.get('system', '')
-            if system:
-                if isinstance(system, str):
-                    text_parts.append(system)
-                elif isinstance(system, list):
-                    # 提取所有文本块的内容
-                    for block in system:
-                        if isinstance(block, dict) and block.get('type') == 'text':
-                            text_parts.append(block.get('text', ''))
-
-            # 统计所有消息内容
-            messages = request_data.get('messages', [])
-            for msg in messages:
-                content = msg.get('content', '')
-                if isinstance(content, str):
-                    text_parts.append(content)
-                elif isinstance(content, list):
-                    for block in content:
-                        if isinstance(block, dict):
-                            if block.get('type') == 'text':
-                                text_parts.append(block.get('text', ''))
-                            elif block.get('type') == 'tool_use':
-                                text_parts.append(block.get('name', ''))
-                                text_parts.append(json.dumps(block.get('input', {})))
-                            elif block.get('type') == 'tool_result':
-                                tool_result_content = block.get('content', [])
-                                if isinstance(tool_result_content, str):
-                                    text_parts.append(tool_result_content)
-                                elif isinstance(tool_result_content, list):
-                                    for result_block in tool_result_content:
-                                        if isinstance(result_block, dict) and result_block.get('type') == 'text':
-                                            text_parts.append(result_block.get('text', ''))
-                                        elif isinstance(result_block, str):
-                                            text_parts.append(result_block)
-
-            # 统计 tools 定义
-            tools = request_data.get('tools', [])
-            for tool in tools:
-                text_parts.append(tool.get('name', ''))
-                text_parts.append(tool.get('description', ''))
-                text_parts.append(json.dumps(tool.get('input_schema', {})))
-
-            # 使用 tiktoken 精确计算
-            full_text = '\n'.join(text_parts)
+            full_text = extract_all_text_for_token_estimation(request_data)
             estimated_tokens = self._count_tokens(full_text)
-
             logger.info(f"估算输入 tokens: {estimated_tokens}")
             return estimated_tokens
-
         except Exception as e:
             logger.warning(f"估算输入 token 失败: {e}")
             return 0
