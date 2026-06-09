@@ -63,7 +63,7 @@ async def verify_api_key(request: Request) -> dict:
         api_key_obj = api_key_manager.validate_key(db, api_key)
         
         if not api_key_obj:
-            logger.warning(f"Invalid API key: {api_key[:10]}...")
+            logger.warning("Invalid API key presented")
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid or expired API key",
@@ -84,7 +84,7 @@ class ApiKeyMiddleware:
     
     def __init__(self, app):
         self.app = app
-        self.public_paths = ["/", "/health", "/docs", "/redoc", "/openapi.json", "/admin"]
+        self.public_paths = ["/", "/health", "/admin"]
     
     async def __call__(self, scope, receive, send):
         if scope["type"] == "http":

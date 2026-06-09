@@ -851,5 +851,5 @@ async def upload_json_and_create_account(
         logger.error(f"上传 JSON 并创建账号时发生错误: {e}", exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"内部服务器错误: {str(e)}"
+            detail="内部服务器错误"
         )

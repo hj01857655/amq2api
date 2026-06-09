@@ -192,8 +192,8 @@ def init_db():
     try:
         admin_key_count = db.query(ApiKey).filter(ApiKey.is_admin == True).count()
         if admin_key_count == 0:
-            # Create default admin API key
-            default_key = "amq-admin-default-key-change-immediately"
+            # Generate a cryptographically random admin API key
+            default_key = f"amq-{secrets.token_urlsafe(32)}"
             default_admin_key = ApiKey(
                 key=default_key,
                 name="默认管理员密钥",
@@ -208,7 +208,8 @@ def init_db():
             print("=" * 60)
             print("⚠️  创建了默认管理员 API 密钥:")
             print(f"   密钥: {default_key}")
-            print("   请立即登录管理面板后创建新的管理员密钥并删除此默认密钥!")
+            print("   请立即保存此密钥并登录管理面板!")
+            print("   此密钥仅显示一次，不会再次出现。")
             print("=" * 60)
     finally:
         db.close()
