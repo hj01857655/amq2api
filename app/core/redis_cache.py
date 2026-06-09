@@ -54,7 +54,7 @@ def is_redis_available() -> bool:
     try:
         _redis_client.ping()
         return True
-    except:
+    except (ConnectionError, RedisError, OSError):
         return False
 
 

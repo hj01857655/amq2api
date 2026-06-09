@@ -5,6 +5,7 @@
 import httpx
 import logging
 from typing import Optional, Dict, Any
+from datetime import datetime, timedelta
 from config import read_global_config, update_global_config
 
 logger = logging.getLogger(__name__)
@@ -45,7 +46,6 @@ async def refresh_token_for_account(
         cached_token = get_token_cache(account_id)
         if cached_token:
             logger.info(f"从 Redis 缓存获取账号 {account_id} 的 token")
-            from datetime import datetime
             expires_at = datetime.fromisoformat(cached_token['expires_at'])
             # 检查是否还有效（提前5分钟刷新）
             if datetime.now() < (expires_at - timedelta(minutes=5)):
@@ -109,7 +109,6 @@ async def refresh_token_for_account(
             # 保存到 Redis 缓存
             if account_id:
                 from app.core.redis_cache import set_token_cache
-                from datetime import datetime, timedelta
                 expires_at = datetime.now() + timedelta(seconds=int(expires_in) if expires_in else 3600)
                 set_token_cache(account_id, new_access_token, new_refresh_token, expires_at)
             

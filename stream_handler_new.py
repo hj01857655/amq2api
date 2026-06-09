@@ -440,7 +440,7 @@ class AmazonQStreamHandler:
         try:
             config = get_config_sync()
             zero_token_models = config.zero_input_token_models
-        except:
+        except Exception:
             zero_token_models = ['haiku']
 
         # 使用更严格的匹配:关键词必须作为独立单词出现(用 - 或 _ 分隔)
