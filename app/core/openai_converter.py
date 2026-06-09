@@ -5,6 +5,8 @@ Converts OpenAI chat completion format to Claude format
 import logging
 from typing import List, Dict, Any, Optional
 
+from app.utils.openai_compat import map_stop_reason, build_openai_chunk
+
 logger = logging.getLogger(__name__)
 
 
@@ -216,20 +218,11 @@ def convert_claude_to_openai_stream(claude_event: dict, event_type: str) -> Opti
     
     if event_type == "message_start":
         # Send initial chunk with role
-        openai_chunk = {
-            "id": f"chatcmpl-{uuid.uuid4().hex[:8]}",
-            "object": "chat.completion.chunk",
-            "created": int(claude_event.get("created", 0)),
-            "model": claude_event.get("model", "gpt-4"),
-            "choices": [{
-                "index": 0,
-                "delta": {
-                    "role": "assistant",
-                    "content": ""
-                },
-                "finish_reason": None
-            }]
-        }
+        openai_chunk = build_openai_chunk(
+            created=int(claude_event.get("created", 0)),
+            model=claude_event.get("model", "gpt-4"),
+            delta={"role": "assistant", "content": ""},
+        )
         return f"data: {json.dumps(openai_chunk)}\n\n"
     
     elif event_type == "content_block_delta":
@@ -237,19 +230,11 @@ def convert_claude_to_openai_stream(claude_event: dict, event_type: str) -> Opti
         delta = claude_event.get("delta", {})
         if delta.get("type") == "text_delta":
             text = delta.get("text", "")
-            openai_chunk = {
-                "id": f"chatcmpl-{uuid.uuid4().hex[:8]}",
-                "object": "chat.completion.chunk",
-                "created": int(claude_event.get("created", 0)),
-                "model": claude_event.get("model", "gpt-4"),
-                "choices": [{
-                    "index": 0,
-                    "delta": {
-                        "content": text
-                    },
-                    "finish_reason": None
-                }]
-            }
+            openai_chunk = build_openai_chunk(
+                created=int(claude_event.get("created", 0)),
+                model=claude_event.get("model", "gpt-4"),
+                delta={"content": text},
+            )
             return f"data: {json.dumps(openai_chunk)}\n\n"
         elif delta.get("type") == "input_json_delta":
             # Tool use input delta - accumulate but don't send yet
@@ -264,27 +249,16 @@ def convert_claude_to_openai_stream(claude_event: dict, event_type: str) -> Opti
             tool_use_id = content_block.get("id")
             tool_name = content_block.get("name")
             
-            openai_chunk = {
-                "id": f"chatcmpl-{uuid.uuid4().hex[:8]}",
-                "object": "chat.completion.chunk",
-                "created": int(claude_event.get("created", 0)),
-                "model": claude_event.get("model", "gpt-4"),
-                "choices": [{
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [{
-                            "index": claude_event.get("index", 0),
-                            "id": tool_use_id,
-                            "type": "function",
-                            "function": {
-                                "name": tool_name,
-                                "arguments": ""
-                            }
-                        }]
-                    },
-                    "finish_reason": None
-                }]
-            }
+            openai_chunk = build_openai_chunk(
+                created=int(claude_event.get("created", 0)),
+                model=claude_event.get("model", "gpt-4"),
+                delta={"tool_calls": [{
+                    "index": claude_event.get("index", 0),
+                    "id": tool_use_id,
+                    "type": "function",
+                    "function": {"name": tool_name, "arguments": ""}
+                }]},
+            )
             return f"data: {json.dumps(openai_chunk)}\n\n"
     
     elif event_type == "content_block_stop":
@@ -296,53 +270,29 @@ def convert_claude_to_openai_stream(claude_event: dict, event_type: str) -> Opti
             tool_name = content_block.get("name")
             tool_input = content_block.get("input", {})
             
-            openai_chunk = {
-                "id": f"chatcmpl-{uuid.uuid4().hex[:8]}",
-                "object": "chat.completion.chunk",
-                "created": int(claude_event.get("created", 0)),
-                "model": claude_event.get("model", "gpt-4"),
-                "choices": [{
-                    "index": 0,
-                    "delta": {
-                        "tool_calls": [{
-                            "index": claude_event.get("index", 0),
-                            "id": tool_use_id,
-                            "type": "function",
-                            "function": {
-                                "name": tool_name,
-                                "arguments": json.dumps(tool_input)
-                            }
-                        }]
-                    },
-                    "finish_reason": None
-                }]
-            }
+            openai_chunk = build_openai_chunk(
+                created=int(claude_event.get("created", 0)),
+                model=claude_event.get("model", "gpt-4"),
+                delta={"tool_calls": [{
+                    "index": claude_event.get("index", 0),
+                    "id": tool_use_id,
+                    "type": "function",
+                    "function": {"name": tool_name, "arguments": json.dumps(tool_input)}
+                }]},
+            )
             return f"data: {json.dumps(openai_chunk)}\n\n"
     
     elif event_type == "message_stop":
         # Send final chunk with finish_reason
         stop_reason = claude_event.get("stop_reason", "stop")
+        finish_reason = map_stop_reason(stop_reason)
         
-        # Map Claude stop reasons to OpenAI format
-        finish_reason_map = {
-            "end_turn": "stop",
-            "max_tokens": "length",
-            "stop_sequence": "stop",
-            "tool_use": "tool_calls"
-        }
-        finish_reason = finish_reason_map.get(stop_reason, "stop")
-        
-        openai_chunk = {
-            "id": f"chatcmpl-{uuid.uuid4().hex[:8]}",
-            "object": "chat.completion.chunk",
-            "created": int(claude_event.get("created", 0)),
-            "model": claude_event.get("model", "gpt-4"),
-            "choices": [{
-                "index": 0,
-                "delta": {},
-                "finish_reason": finish_reason
-            }]
-        }
+        openai_chunk = build_openai_chunk(
+            created=int(claude_event.get("created", 0)),
+            model=claude_event.get("model", "gpt-4"),
+            delta={},
+            finish_reason=finish_reason,
+        )
         return f"data: {json.dumps(openai_chunk)}\n\ndata: [DONE]\n\n"
     
     return None
@@ -417,13 +367,7 @@ def convert_claude_to_openai_non_stream(claude_events: list[dict]) -> dict:
         
         elif event_type == "message_stop":
             stop_reason = event.get("stop_reason", "stop")
-            finish_reason_map = {
-                "end_turn": "stop",
-                "max_tokens": "length",
-                "stop_sequence": "stop",
-                "tool_use": "tool_calls"
-            }
-            finish_reason = finish_reason_map.get(stop_reason, "stop")
+            finish_reason = map_stop_reason(stop_reason)
     
     # Build response
     content = "".join(content_parts)

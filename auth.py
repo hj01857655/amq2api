@@ -6,6 +6,7 @@ import httpx
 import logging
 from typing import Optional, Dict, Any
 from config import read_global_config, update_global_config
+from app.utils.headers import build_token_refresh_headers
 
 logger = logging.getLogger(__name__)
 
@@ -72,17 +73,7 @@ async def refresh_token_for_account(
                 "clientSecret": client_secret
             }
 
-            # 构建 AWS SDK 风格的请求头（完整版本）
-            import uuid
-            headers = {
-                "Content-Type": "application/json",
-                "User-Agent": "aws-sdk-rust/1.3.9 os/macos lang/rust/1.87.0",
-                "X-Amz-User-Agent": "aws-sdk-rust/1.3.9 ua/2.1 api/ssooidc/1.88.0 os/macos lang/rust/1.87.0 m/E app/AmazonQ-For-CLI",
-                "Amz-Sdk-Request": "attempt=1; max=3",
-                "Amz-Sdk-Invocation-Id": str(uuid.uuid4()),
-                "Accept": "*/*",
-                "Accept-Encoding": "gzip, deflate, br"
-            }
+            headers = build_token_refresh_headers()
 
             response = await http_client.post(
                 token_endpoint,
@@ -155,17 +146,7 @@ async def refresh_token() -> bool:
                 "clientSecret": config.client_secret
             }
 
-            # 构建 AWS SDK 风格的请求头（完整版本）
-            import uuid
-            headers = {
-                "Content-Type": "application/json",
-                "User-Agent": "aws-sdk-rust/1.3.9 os/macos lang/rust/1.87.0",
-                "X-Amz-User-Agent": "aws-sdk-rust/1.3.9 ua/2.1 api/ssooidc/1.88.0 os/macos lang/rust/1.87.0 m/E app/AmazonQ-For-CLI",
-                "Amz-Sdk-Request": "attempt=1; max=3",
-                "Amz-Sdk-Invocation-Id": "362523fb-ad17-428a-b3be-5a812faf0448",
-                "Accept": "*/*",
-                "Accept-Encoding": "gzip, deflate, br"
-            }
+            headers = build_token_refresh_headers()
 
             response = await http_client.post(
                 config.token_endpoint,
